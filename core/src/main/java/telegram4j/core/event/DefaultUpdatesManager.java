@@ -418,6 +418,7 @@ public class DefaultUpdatesManager implements UpdatesManager {
                 var diff = (BaseDifference) difference;
 
                 yield applyState(diff.state(), false)
+                        .then(republishEncrypted(diff.newEncryptedMessages(), diff.state().qts()))
                         .thenMany(handleUpdates(diff.newMessages(), diff.otherUpdates(),
                                 diff.chats(), diff.users(), false));
             }
@@ -426,6 +427,7 @@ public class DefaultUpdatesManager implements UpdatesManager {
                 State state = diff.intermediateState();
 
                 yield applyState(state, true)
+                        .then(republishEncrypted(diff.newEncryptedMessages(), state.qts()))
                         .thenMany(handleUpdates(diff.newMessages(), diff.otherUpdates(),
                                 diff.chats(), diff.users(), false))
                         .concatWith(getDifference(state.pts(), state.qts(), state.date()));
@@ -444,6 +446,43 @@ public class DefaultUpdatesManager implements UpdatesManager {
         } else { // MessageEmpty
             return null;
         }
+    }
+
+    /**
+     * Republishes encrypted messages carried by a difference to the raw update dispatcher.
+     *
+     * <p> These messages are not passed through {@link #handleUpdates}: secret chats do not have
+     * their own {@link telegram4j.core.event.domain.Event Event} yet and are consumed from the raw
+     * dispatcher instead. Without this republishing, a listener would miss
+     * {@code updateNewEncryptedMessage} updates that arrived while the client was away: the session
+     * survives a reconnect, so the server considers those updates delivered and does not push them
+     * again. They are returned in {@code new_encrypted_messages}.
+     *
+     * <p><b>Ordering:</b> call this only after {@link #applyState} has advanced {@code qts} to the
+     * supplied value. Publishing feeds the messages back into this manager; because {@code qts} is
+     * already current, they are recognized as already seen and dropped without requesting another
+     * difference. Publishing before {@code applyState} breaks this invariant and may cause duplicate
+     * processing or an extra difference request.
+     *
+     * @implNote A stopgap while secret chats live outside the event model. Once they have events of
+     * their own, these updates belong in {@code otherUpdates} above, and the {@code qts} branch of
+     * {@link #applyUpdate} should stop discarding updates that came from a difference.
+     */
+    private Mono<Void> republishEncrypted(List<EncryptedMessage> messages, int qts) {
+        if (messages.isEmpty()) {
+            return Mono.empty();
+        }
+
+        return Mono.fromRunnable(() -> {
+            log.debug("Republishing {} encrypted message(s) from the difference, qts: {}",
+                    messages.size(), qts);
+
+            var dispatcher = client.getMtProtoClientGroup().updates();
+            for (EncryptedMessage message : messages) {
+                dispatcher.publish(ImmutableUpdateShort.of(
+                        ImmutableUpdateNewEncryptedMessage.of(message, qts), date));
+            }
+        });
     }
 
     protected Flux<Event> handleUpdates(List<telegram4j.tl.Message> newMessages, List<Update> otherUpdates,
