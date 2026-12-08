@@ -75,6 +75,9 @@ public class FileStoreLayout implements StoreLayout, SecretChatStore {
     protected volatile DcOptions dcOptions = DcOptions.createDefault(false);
     protected volatile PublicRsaKeyRegister publicRsaKeyRegister = PublicRsaKeyRegister.createDefault();
     protected volatile State state;
+    /** Held from {@link #initialize()} to {@link #close()}; see {@link SessionFileLock}. */
+    @Nullable
+    protected volatile SessionFileLock sessionLock;
 
     public FileStoreLayout(StoreLayout entityDelegate) {
         this(entityDelegate, DEFAULT_DATA_FILE, Executors.newSingleThreadExecutor());
@@ -493,6 +496,10 @@ public class FileStoreLayout implements StoreLayout, SecretChatStore {
     @Override
     public Mono<Void> initialize() {
         return Mono.fromRunnable(() -> {
+            // before reading: a session someone else is running is not ours to load either
+            if (sessionLock == null) {
+                sessionLock = SessionFileLock.acquire(dataFile);
+            }
             if (Files.notExists(dataFile)) {
                 return;
             }
@@ -526,7 +533,15 @@ public class FileStoreLayout implements StoreLayout, SecretChatStore {
                 // forced: an unforced save is skipped when another is already running, which
                 // would shut the executor down having written nothing
                 .and(trySave(true)
-                        .then(Mono.fromRunnable(persistExecutor::shutdown)));
+                        .then(Mono.fromRunnable(persistExecutor::shutdown)))
+                // only once the last save is written, or the next owner could read a stale file
+                .then(Mono.fromRunnable(() -> {
+                    SessionFileLock lock = sessionLock;
+                    sessionLock = null;
+                    if (lock != null) {
+                        lock.close();
+                    }
+                }));
     }
 
     @Override

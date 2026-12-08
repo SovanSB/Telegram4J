@@ -11,6 +11,7 @@ logs
 # SecretChatConsole: the settings are local, and the session holds the account's authorization
 # key and every secret chat key in the clear
 secret-chat-console*.bin
+secret-chat-console*.bin.lock
 secret-chat-console.properties
 
 # SecretChatConsole: the messages kept for resending, still encrypted but under keys which are in
