@@ -143,6 +143,24 @@ public final class SecretChatConsole {
     static final boolean ACCEPT_LEGACY_MTPROTO = Boolean.parseBoolean(
             getSetting("T4J_ACCEPT_LEGACY_MTPROTO", "accept.legacy.mtproto", "false"));
 
+    /**
+     * Whether the account is shown as online while this runs.
+     *
+     * <p>Nothing else reports it, so the account stays offline however long the client is
+     * connected. What this changes is what other people see, which is both the point of turning
+     * it on and the reason it can be turned off.
+     */
+    static final boolean ONLINE = Boolean.parseBoolean(
+            getSetting("T4J_ONLINE", "online", "true"));
+
+    /**
+     * How often being online is reported again.
+     *
+     * <p>The server lets the status lapse a few minutes after the last report, so this is a
+     * heartbeat rather than a switch.
+     */
+    static final Duration ONLINE_INTERVAL = Duration.ofSeconds(60);
+
     /** How many sent messages each chat keeps so it can send them again when the peer asks. */
     static final int OUTBOX_CAPACITY = Integer.parseInt(getSetting("T4J_OUTBOX_CAPACITY",
             "outbox.capacity", String.valueOf(SecretChatOutboxImpl.DEFAULT_CAPACITY)));
@@ -190,6 +208,15 @@ public final class SecretChatConsole {
      */
     static final int ANSWER_LIMIT = 5;
     static final Duration ANSWER_WINDOW = Duration.ofSeconds(6);
+
+    /**
+     * How long a command may run before the loop takes the console back.
+     *
+     * <p>Commands run one at a time, and a request made while the client is disconnected waits in
+     * its queue rather than failing. Without this, one {@code /send} during an outage swallows
+     * every command typed after it, {@code /help} included.
+     */
+    static final Duration COMMAND_TIMEOUT = Duration.ofSeconds(30);
 
     /** Send times of the recent answers, oldest first. */
     static final Deque<Instant> RECENT_ANSWERS = new ArrayDeque<>();
@@ -255,6 +282,7 @@ public final class SecretChatConsole {
                             resumeSecretChats(secretChatsManager),
                             handleOrdinaryMessages(client),
                             handleRawUpdates(client, secretChatsManager),
+                            keepOnline(client),
                             readCommands(client, secretChatsManager));
                 })
                 .block();
@@ -530,6 +558,59 @@ public final class SecretChatConsole {
 
     // region commands
 
+    /**
+     * Reports the account as online for as long as this runs, where {@link #ONLINE} asks for it.
+     *
+     * <p>The status lapses by itself a few minutes after the last report, so it is sent again and
+     * again rather than once. A report that fails is logged and the next one still goes: being
+     * shown as offline is not a reason to bring the client down.
+     *
+     * <p>The next report is timed from the end of the one before it, not on a fixed interval. A
+     * request made while the client is disconnected waits in its queue instead of failing, so a
+     * fixed interval would pile up one report for every minute an outage lasts and send them all
+     * at once on reconnect. Waiting for each one keeps a single report outstanding however long
+     * the outage, and {@link Flux#interval} would in any case end the client with a backpressure
+     * error once the ticks it cannot deliver fill its buffer.
+     *
+     * <p>Errors are logged rather than raised, which is why the loop has to be ended by
+     * {@link MTProtoTelegramClient#onDisconnect()} rather than by one: left to itself it would
+     * keep reporting into a closed client once a minute, and {@code /quit} would never return.
+     */
+    static Mono<Void> keepOnline(MTProtoTelegramClient client) {
+        if (!ONLINE) {
+            return Mono.empty();
+        }
+
+        var account = client.getServiceHolder().getAccountService();
+        return Mono.defer(() -> account.updateStatus(false))
+                .onErrorResume(e -> {
+                    log("could not report being online: " + e);
+                    return Mono.empty();
+                })
+                .repeatWhen(reports -> reports.delayElements(ONLINE_INTERVAL))
+                .takeUntilOther(client.onDisconnect())
+                .then();
+    }
+
+    /**
+     * Reports the account as offline on the way out, where it was reported online.
+     *
+     * <p>Without this it stays shown as online until the server lets the last report lapse,
+     * minutes after the process is gone.
+     */
+    static Mono<Void> goOffline(MTProtoTelegramClient client) {
+        if (!ONLINE) {
+            return Mono.empty();
+        }
+
+        return client.getServiceHolder().getAccountService().updateStatus(true)
+                .onErrorResume(e -> {
+                    log("could not report going offline: " + e);
+                    return Mono.empty();
+                })
+                .then();
+    }
+
     static Mono<Void> readCommands(MTProtoTelegramClient client, SecretChatManager secretChats) {
         log(HELP);
 
@@ -538,6 +619,14 @@ public final class SecretChatConsole {
                 .filter(line -> !line.isEmpty())
                 .takeWhile(line -> !line.equalsIgnoreCase("/quit"))
                 .concatMap(line -> runCommand(client, secretChats, line)
+                        // giving up on the wait is not giving up on the request: it stays queued
+                        // in the client and goes out when the connection is back, which is why
+                        // this says what it says
+                        .timeout(COMMAND_TIMEOUT, Mono.<Void>fromRunnable(() ->
+                                log("'" + line + "' is still waiting after " + COMMAND_TIMEOUT
+                                        + ", taking the console back. It is most likely waiting"
+                                        + " for the connection, and may yet go through once that"
+                                        + " is back")))
                         .onErrorResume(e -> {
                             log("command failed: " + e);
                             return Mono.empty();
@@ -546,7 +635,7 @@ public final class SecretChatConsole {
                 // never complete by themselves, so the connection has to be taken down
                 .then(Mono.defer(() -> {
                     log("disconnecting");
-                    return client.disconnect();
+                    return goOffline(client).then(client.disconnect());
                 }));
     }
 
